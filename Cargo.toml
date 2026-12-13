@@ -1,6 +1,6 @@
 [package]
 name = "nice-plug-vizia"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2024"
 authors = ["George Atkinson <geom3trik@vizia.dev>", "Michał Kalbarczyk <fazibear@gmail.com>"]
 license = "MIT"
@@ -14,28 +14,13 @@ crate-type = ["cdylib", "lib"]
 
 [dependencies]
 nice-plug-core = "0.4.2"
-
-# Use Vizia's upstream baseview backend for rendering and window lifecycle.
-vizia = { version = "0.5", default-features = false, features = ["baseview"] }
 vizia_baseview = "0.5"
 raw-window-handle = "0.6"
 keyboard-types = "0.8"
-
 crossbeam = "0.8"
-# Used by `ParamRegistry` for its signal map — flushing happens from the host /
-# audio thread, and `parking_lot::Mutex` avoids the priority-inversion and
-# poisoning overhead of `std::sync::Mutex` if the UI thread happens to hold the
-# lock during widget construction when a parameter change arrives.
 parking_lot = "0.13"
-# To make the state persistable
+vizia = { version = "0.5", default-features = false, features = ["baseview"] }
 serde = { version = "1.0", features = ["derive"] }
 
-
-# [profile.release]
-# lto = "thin"
-# strip = "symbols"
-
-# [profile.profiling]
-# inherits = "release"
-# debug = true
-# strip = "none"
+[dev-dependencies]
+serde_json = "1"

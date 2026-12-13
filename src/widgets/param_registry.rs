@@ -13,9 +13,7 @@
 //! access and reuses them on subsequent accesses.
 //!
 //! The editor side is responsible for flushing current values from [`ParamPtr`]s into the
-//! registry's signals whenever nice-plug reports a parameter change (via
-//! [`Editor::parameter_value_changed`](nice_plug::prelude::Editor::parameter_value_changed) /
-//! [`Editor::parameter_values_changed`](nice_plug::prelude::Editor::parameter_values_changed)).
+//! registry's signals whenever nice-plug reports a parameter change through the editor handle.
 //! See [`ParamRegistry::flush_all`].
 //!
 //! The type is cheaply `Clone` (it's an `Arc` internally), so the editor can keep its own
@@ -51,11 +49,7 @@ pub struct ParamRegistry {
 struct ParamRegistryInner {
     /// Lazily populated map of `(ParamPtr, axis)` → signal.
     ///
-    /// Locked briefly by widgets on construction (UI thread) and by the editor on every
-    /// parameter-change callback ([`flush_all`](ParamRegistry::flush_all), which nice-plug
-    /// calls on the host / audio thread). Using `parking_lot::Mutex` rather than
-    /// `std::sync::Mutex` keeps the audio-thread side light — no poisoning checks, no
-    /// priority-inversion hazard if the UI thread is holding the lock during widget build.
+    /// Locked briefly during widget construction and editor-handle parameter updates.
     signals: Mutex<HashMap<(ParamPtr, ParamAxis), SyncSignal<f32>>>,
 }
 
@@ -106,10 +100,7 @@ impl ParamRegistry {
     }
 
     /// Re-read every registered parameter via unsafe `ParamPtr` and write the current value
-    /// into its signal. Intended to be called from the editor's
-    /// [`parameter_values_changed`](nice_plug::prelude::Editor::parameter_values_changed) hook
-    /// (which reports "something moved but we don't know what") so every widget catches up
-    /// in one sweep.
+    /// into its signal so every widget catches up in one sweep.
     pub fn flush_all(&self) {
         let signals = self.inner.signals.lock();
 
@@ -126,12 +117,7 @@ impl ParamRegistry {
     }
 
     /// Re-read a single parameter via unsafe `ParamPtr` and write its current value into each
-    /// of its registered axis signals (modulated + unmodulated). Intended to be called from
-    /// the editor's
-    /// [`parameter_value_changed`](nice_plug::prelude::Editor::parameter_value_changed) /
-    /// [`parameter_modulation_changed`](nice_plug::prelude::Editor::parameter_modulation_changed)
-    /// hooks — both of which report the specific parameter that moved — so a single-parameter
-    /// change doesn't iterate every signal in the registry.
+    /// of its registered axis signals (modulated + unmodulated).
     ///
     /// Axes with no signal registered for this parameter are silently skipped.
     pub fn flush_one(&self, param_ptr: ParamPtr) {
@@ -159,3 +145,23 @@ impl Default for ParamRegistry {
 }
 
 impl Model for ParamRegistry {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nice_plug_core::params::{FloatParam, Param, range::FloatRange};
+
+    #[test]
+    fn host_changes_reach_registered_signals() {
+        let parameter = FloatParam::new("Test", 0.5, FloatRange::Linear { min: 0.0, max: 1.0 });
+        let _context = Context::new();
+        let registry = ParamRegistry::new();
+        let value = registry.unmodulated(parameter.as_ptr());
+        // SAFETY: the parameter outlives the registry and its signal.
+        unsafe {
+            parameter.as_ptr()._internal_set_normalized_value(0.75);
+        }
+        registry.flush_all();
+        assert_eq!(value.get(), 0.75);
+    }
+}

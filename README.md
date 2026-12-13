@@ -19,6 +19,42 @@ If an existing lockfile resolves bindgen 0.73.2 with incompatible `syn` and
 `prettyplease` versions, run `cargo update -p bindgen -p prettyplease` together.
 This repository leaves `Cargo.lock` untracked because it is a library.
 
+## Resizing and DPI
+
+The resize and DPI integration is ported from
+[vizia-plug PR #42](https://github.com/vizia/vizia-plug/pull/42).
+Host fallback DPI and actual window DPI are tracked separately, and advertised
+sizes use the platform's native units. A mismatched initial host size receives
+one correction, avoiding a resize loop if the host refuses it.
+
+```rust,ignore
+use nice_plug_core::editor::ResizeHint;
+use nice_plug_vizia::{ViziaState, widgets::GlobalScaleResizeHandle};
+
+let state = ViziaState::new((225, 150))
+    .with_user_scale_factor(1.0)
+    .with_resize_hint(ResizeHint::non_resizable());
+// Inside the GUI builder:
+GlobalScaleResizeHandle::new(cx);
+```
+
+Persist `Arc<ViziaState>` in your parameters to save both dimensions and zoom.
+Old presets containing only zoom still load. The callback constructors and
+`new_with_default_scale_factor` remain supported; a callback supplies dimensions
+until a host resize, explicit size event, or restored preset stores a size.
+
+Emit `WindowEvent::SetSize` to change layout dimensions, or
+`WindowEvent::SetUserScale` to zoom. Both update the saved state. Alternatively,
+call `set_inner_logical_size` and emit `GuiContextEvent::Resize`.
+The gain example includes zoom buttons and the bottom-right scale handle.
+
+The Windows standalone example enables nice-plug's `unsafe_standalone_dpi_fix`
+feature and implements its DPI-awareness hook. It runs only in standalone mode;
+embedded plugins leave process DPI awareness to their host. Use that feature
+only with a single windowing setup and without hosting other plugins.
+Live DPI changes in parented Windows windows may still require reopening, and
+standalone window resize hints remain limited by baseview, as noted in the PR.
+
 ## Slider layout compatibility
 
 The newer Vizia revision sets `ZStack` to `size: auto` by default. `ParamSlider` explicitly applies `.size(Stretch(1.0))` to its inner `ZStack` so the value label and fill bar occupy the slider's bounds. Without this, the inner content can collapse to zero size while the outer slider still responds to hover. This accommodates a Vizia theme change, rather than a baseview backend change.

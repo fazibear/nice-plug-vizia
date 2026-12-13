@@ -1,9 +1,9 @@
 //! A slider that integrates with NIH-plug's [`Param`] types.
 
+use keyboard_types::NamedKey;
 use nice_plug_core::params::Param;
 use nice_plug_core::params::internals::ParamPtr;
 use vizia::prelude::*;
-use keyboard_types::NamedKey;
 
 use super::param_base::ParamWidgetBase;
 use super::util::{self, ModifiersExt};
@@ -535,7 +535,11 @@ impl View for ParamSlider {
             }
             WindowEvent::MouseScroll(_scroll_x, scroll_y) if self.use_scroll_wheel => {
                 // A regular scroll wheel sends ±1; smooth-scrolling trackpads send anything.
-                self.scrolled_lines += scroll_y;
+                if !scroll_y.is_finite() {
+                    return;
+                }
+                // Bound work for unusually large platform scroll events.
+                self.scrolled_lines = (self.scrolled_lines + scroll_y).clamp(-100.0, 100.0);
 
                 if self.scrolled_lines.abs() >= 1.0 {
                     let use_finer_steps = cx.modifiers().shift();
@@ -601,5 +605,38 @@ impl ParamSliderExt for Handle<'_, ParamSlider> {
         self.modify(|param_slider: &mut ParamSlider| {
             param_slider.label_override.set(Some(value.into()));
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::widgets::param_registry::ParamRegistry;
+    use nice_plug_core::params::{FloatParam, range::FloatRange};
+
+    #[test]
+    fn scroll_rejects_nonfinite_deltas_and_bounds_large_events() {
+        let parameter = FloatParam::new("Test", 0.5, FloatRange::Linear { min: 0.0, max: 1.0 });
+        let mut context = Context::new();
+        ParamRegistry::new().build(&mut context);
+        let mut event_context = Context::new();
+        ParamSlider::new(&mut context, &parameter).modify(|slider| {
+            let mut cx = EventContext::new(&mut event_context);
+            for delta in [
+                f32::NAN,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                f32::MAX,
+                -f32::MAX,
+            ] {
+                slider.event(
+                    &mut cx,
+                    &mut Event::new(WindowEvent::MouseScroll(0.0, delta)),
+                );
+                assert_eq!(slider.scrolled_lines, 0.0);
+            }
+            slider.event(&mut cx, &mut Event::new(WindowEvent::MouseScroll(0.0, 0.5)));
+            assert_eq!(slider.scrolled_lines, 0.5);
+        });
     }
 }

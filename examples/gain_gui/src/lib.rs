@@ -1,7 +1,7 @@
 use nice_plug::prelude::*;
 use nice_plug::util::AtomicF32;
-use std::sync::Arc;
 use nice_plug_vizia::ViziaState;
+use std::sync::Arc;
 
 mod editor;
 

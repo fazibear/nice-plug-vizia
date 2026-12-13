@@ -49,7 +49,7 @@ pub fn remap_current_entity_x_t(cx: &EventContext, t: f32) -> f32 {
 /// # Note
 ///
 /// As y-coordinates increase from top to bottom, this value is likely the inverse of what you want.
-/// 0.0 is the bottom of the enitty and 1.0 corresponds to the top of the entity.
+/// 0.0 is the top of the entity and 1.0 corresponds to the bottom of the entity.
 pub fn remap_current_entity_y_t(cx: &EventContext, t: f32) -> f32 {
     let border_width = cx.border_width();
     let y_pos = cx.cache.get_posy(cx.current()) + border_width;
@@ -72,7 +72,7 @@ pub fn remap_current_entity_x_coordinate(cx: &EventContext, x_coord: f32) -> f32
 /// # Note
 ///
 /// As y-coordinates increase from top to bottom, this value is likely the inverse of what you want.
-/// 0.0 is the bottom of the enitty and 1.0 corresponds to the top of the entity.
+/// 0.0 is the top of the entity and 1.0 corresponds to the bottom of the entity.
 pub fn remap_current_entity_y_coordinate(cx: &EventContext, y_coord: f32) -> f32 {
     let border_width = cx.border_width();
     let y_pos = cx.cache.get_posy(cx.current()) + border_width;

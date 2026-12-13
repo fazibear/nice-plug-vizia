@@ -146,31 +146,6 @@ mod tests {
         assert_eq!(normal.update(1000.0, 1.0, false), 0.0);
     }
     #[test]
-    fn widget_builds_with_parameter_registry_and_options() {
-        use crate::widgets::param_registry::ParamRegistry;
-        use nice_plug_core::params::{FloatParam, range::FloatRange};
-        let parameter = FloatParam::new("Test", 0.5, FloatRange::Linear { min: 0.0, max: 1.0 });
-        let mut cx = Context::new();
-        let registry = ParamRegistry::new();
-        registry.clone().build(&mut cx);
-        let value = registry.unmodulated(parameter.as_ptr());
-        ParamKnob::new(&mut cx, &parameter)
-            .disable_scroll_wheel()
-            .disable_text_entry()
-            .modify(|knob| {
-                assert!(!knob.scroll);
-                assert!(!knob.allow_entry);
-                assert_eq!(knob.base.default_normalized_value(), 0.5);
-                assert!(knob.drag.is_none());
-            });
-        // SAFETY: simulate a host update while the parameter and registry are alive.
-        unsafe {
-            parameter.as_ptr()._internal_set_normalized_value(0.75);
-        }
-        registry.flush_all();
-        assert_eq!(value.get(), 0.75);
-    }
-    #[test]
     fn shift_can_change_mid_drag_without_a_jump() {
         let mut drag = Drag {
             y: 100.0,

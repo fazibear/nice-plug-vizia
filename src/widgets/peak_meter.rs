@@ -57,75 +57,13 @@ impl PeakMeter {
     /// the peak value is latched for that duration before decaying.
     ///
     /// Typical setup: an `Arc<AtomicF32>` (or similar) updated by the audio thread, mirrored
-    /// into a `SyncSignal<f32>` from a periodic UI-side tick. See the `gain_gui` example.
+    /// into a `SyncSignal<f32>` from a periodic UI-side tick.
     pub fn new(
         cx: &mut Context,
         level_dbfs: SyncSignal<f32>,
         hold_time: Option<Duration>,
     ) -> Handle<'_, Self> {
-        Self.build(cx, move |cx| {
-            // `PeakMeterBar` paints directly from the `level_dbfs` signal (read inside
-            // `draw()`). A signal read from `draw()` does *not* register the view for
-            // redraws, so we explicitly bind to `level_dbfs` for the "level changed →
-            // repaint" path.
-            let bar = PeakMeterBar {
-                level_source: LevelSource::Signal(level_dbfs),
-                hold_time,
-                held_peak_dbfs: Cell::new(f32::MIN),
-                last_held_at: Cell::new(None),
-            }
-            .build(cx, |_| {})
-            .class("bar")
-            .bind(level_dbfs, |mut handle| handle.needs_redraw());
-
-            let bar_entity = bar.entity();
-
-            // When `hold_time` is set, the held-peak value decays on wall-clock time. If the
-            // source goes silent, `level_dbfs` stops changing and the `bind` above stops
-            // triggering repaints — the held peak would stay stuck forever without this
-            // timer nudging a repaint periodically. `draw()` reads `Instant::now()` and
-            // expires the hold on its own.
-            if hold_time.is_some() {
-                let decay_timer = cx.add_timer(DECAY_TICK_INTERVAL, None, move |cx, action| {
-                    if matches!(action, TimerAction::Tick(_)) {
-                        cx.with_current(bar_entity, |cx| cx.needs_redraw());
-                    }
-                });
-                cx.start_timer(decay_timer);
-            }
-
-            HStack::new(cx, |cx| {
-                for tick_db in TEXT_TICKS {
-                    let first_tick = tick_db == TEXT_TICKS[0];
-                    let last_tick = tick_db == TEXT_TICKS[TEXT_TICKS.len() - 1];
-                    VStack::new(cx, |cx| {
-                        if !last_tick {
-                            Element::new(cx).class("ticks__tick");
-                        }
-
-                        if first_tick {
-                            Label::new(cx, "-inf")
-                                .class("ticks__label")
-                                .class("ticks__label--inf")
-                        } else if last_tick {
-                            // Only in the array to make positioning easier.
-                            Label::new(cx, "dBFS")
-                                .class("ticks__label")
-                                .class("ticks__label--dbfs")
-                        } else {
-                            Label::new(cx, tick_db.to_string()).class("ticks__label")
-                        };
-                    })
-                    .width(Auto)
-                    .alignment(Alignment::TopCenter);
-
-                    if !last_tick {
-                        Spacer::new(cx);
-                    }
-                }
-            })
-            .class("ticks");
-        })
+        Self::build_meter(cx, LevelSource::Signal(level_dbfs), hold_time)
     }
 
     /// Creates a new [`PeakMeter`] with a closure that returns the current dBFS value.
@@ -138,9 +76,27 @@ impl PeakMeter {
         level_dbfs_getter: impl Fn() -> f32 + Send + Sync + 'static,
         hold_time: Option<Duration>,
     ) -> Handle<'_, Self> {
+        Self::build_meter(
+            cx,
+            LevelSource::Getter(Arc::new(level_dbfs_getter)),
+            hold_time,
+        )
+    }
+
+    fn build_meter(
+        cx: &mut Context,
+        level_source: LevelSource,
+        hold_time: Option<Duration>,
+    ) -> Handle<'_, Self> {
         Self.build(cx, move |cx| {
-            let bar = PeakMeterBar {
-                level_source: LevelSource::Getter(Arc::new(level_dbfs_getter)),
+            let (signal, repaint_interval) = match &level_source {
+                LevelSource::Signal(signal) => {
+                    (Some(*signal), hold_time.map(|_| DECAY_TICK_INTERVAL))
+                }
+                LevelSource::Getter(_) => (None, Some(GETTER_REPAINT_INTERVAL)),
+            };
+            let mut bar = PeakMeterBar {
+                level_source,
                 hold_time,
                 held_peak_dbfs: Cell::new(f32::MIN),
                 last_held_at: Cell::new(None),
@@ -148,46 +104,56 @@ impl PeakMeter {
             .build(cx, |_| {})
             .class("bar");
 
+            // Signal reads in draw() do not subscribe the view to redraws.
+            if let Some(signal) = signal {
+                bar = bar.bind(signal, |mut handle| handle.needs_redraw());
+            }
             let bar_entity = bar.entity();
-            let repaint_timer = cx.add_timer(GETTER_REPAINT_INTERVAL, None, move |cx, action| {
-                if matches!(action, TimerAction::Tick(_)) {
-                    cx.with_current(bar_entity, |cx| cx.needs_redraw());
-                }
-            });
-            cx.start_timer(repaint_timer);
-
-            HStack::new(cx, |cx| {
-                for tick_db in TEXT_TICKS {
-                    let first_tick = tick_db == TEXT_TICKS[0];
-                    let last_tick = tick_db == TEXT_TICKS[TEXT_TICKS.len() - 1];
-                    VStack::new(cx, |cx| {
-                        if !last_tick {
-                            Element::new(cx).class("ticks__tick");
-                        }
-
-                        if first_tick {
-                            Label::new(cx, "-inf")
-                                .class("ticks__label")
-                                .class("ticks__label--inf")
-                        } else if last_tick {
-                            // Only in the array to make positioning easier.
-                            Label::new(cx, "dBFS")
-                                .class("ticks__label")
-                                .class("ticks__label--dbfs")
-                        } else {
-                            Label::new(cx, tick_db.to_string()).class("ticks__label")
-                        };
-                    })
-                    .width(Auto)
-                    .alignment(Alignment::TopCenter);
-
-                    if !last_tick {
-                        Spacer::new(cx);
+            // Timers poll getters and expire held peaks when a signal stops changing.
+            if let Some(interval) = repaint_interval {
+                let timer = cx.add_timer(interval, None, move |cx, action| {
+                    if matches!(action, TimerAction::Tick(_)) {
+                        cx.with_current(bar_entity, |cx| cx.needs_redraw());
                     }
-                }
-            })
-            .class("ticks");
+                });
+                cx.start_timer(timer);
+            }
+            Self::ticks(cx);
         })
+    }
+
+    fn ticks(cx: &mut Context) {
+        HStack::new(cx, |cx| {
+            for tick_db in TEXT_TICKS {
+                let first_tick = tick_db == TEXT_TICKS[0];
+                let last_tick = tick_db == TEXT_TICKS[TEXT_TICKS.len() - 1];
+                VStack::new(cx, |cx| {
+                    if !last_tick {
+                        Element::new(cx).class("ticks__tick");
+                    }
+
+                    if first_tick {
+                        Label::new(cx, "-inf")
+                            .class("ticks__label")
+                            .class("ticks__label--inf")
+                    } else if last_tick {
+                        // Only in the array to make positioning easier.
+                        Label::new(cx, "dBFS")
+                            .class("ticks__label")
+                            .class("ticks__label--dbfs")
+                    } else {
+                        Label::new(cx, tick_db.to_string()).class("ticks__label")
+                    };
+                })
+                .width(Auto)
+                .alignment(Alignment::TopCenter);
+
+                if !last_tick {
+                    Spacer::new(cx);
+                }
+            }
+        })
+        .class("ticks");
     }
 }
 
