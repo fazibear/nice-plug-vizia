@@ -6,11 +6,18 @@ This crate allows for the use of the Vizia GUI library with the [nice-plug](http
 
 ## Backend
 
-Like upstream `vizia_baseview`, this crate uses published baseview 0.4.x. It keeps a local backend for nice-plug integration:
+This crate uses crates.io Vizia 0.5 and its upstream `vizia_baseview` backend
+with published baseview 0.4.2 or newer. Rendering, input events, reactive scopes,
+and window lifecycle are managed upstream.
 
-- Merges the `vizia_baseview` windowing/rendering backend in as `src/backend/`, split into the same modules (`proxy`, `application`, `window`).
-- Drives vizia from the **main published [`baseview`](https://crates.io/crates/baseview) 0.4.x** directly, so `EditorHandle::Window` is a real `baseview::Window` exposing the window-control API nice-plug needs.
-- Uses **vizia without its `baseview` feature**; the `ViziaEditor` is type-erased (a concrete, non-generic `Plugin::Editor`).
+The adapter provides nice-plug 0.4 host callbacks, attached/deferred/detached
+window creation, parameter synchronization, host keyboard forwarding, and widgets.
+`EditorHandle::Window` remains a real `baseview::Window` for host window controls.
+Continuous frames keep host parameter and keyboard polling active.
+
+If an existing lockfile resolves bindgen 0.73.2 with incompatible `syn` and
+`prettyplease` versions, run `cargo update -p bindgen -p prettyplease` together.
+This repository leaves `Cargo.lock` untracked because it is a library.
 
 ## Slider layout compatibility
 

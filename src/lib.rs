@@ -15,7 +15,6 @@ use vizia::prelude::*;
 // Re-export for convenience
 pub use vizia;
 
-mod backend;
 mod editor;
 pub mod widgets;
 

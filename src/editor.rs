@@ -1,6 +1,6 @@
 //! The [`Editor`] trait implementation for VIZIA editors.
 
-use baseview::{Window, WindowContext};
+use keyboard_types::NamedKey;
 use nice_plug_core::context::gui::GuiContext;
 use nice_plug_core::debug::*;
 use nice_plug_core::editor::dpi::NativeSize;
@@ -10,11 +10,12 @@ use nice_plug_core::editor::{
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use keyboard_types::NamedKey;
 use vizia::prelude::*;
 use vizia::views::TextEvent;
+use vizia_baseview::{
+    Application, FramePolicy, Window, WindowParentingPolicy, WindowScalePolicy, baseview,
+};
 
-use crate::backend;
 use crate::widgets::RawParamEvent;
 use crate::widgets::param_registry::ParamRegistry;
 use crate::{ViziaState, ViziaTheming, widgets};
@@ -94,11 +95,6 @@ impl Editor for ViziaEditor {
         let (unscaled_width, unscaled_height) = vizia_state.inner_logical_size();
         let user_scale_factor = vizia_state.user_scale_factor();
 
-        // The size baseview creates the window at. baseview treats the user
-        // scale factor as part of the logical size, so fold it in here.
-        let logical_width = unscaled_width as f64 * user_scale_factor;
-        let logical_height = unscaled_height as f64 * user_scale_factor;
-
         let emit_parameters_changed_event = self.emit_parameters_changed_event.clone();
         let key_inject = self.key_inject.clone();
 
@@ -111,8 +107,7 @@ impl Editor for ViziaEditor {
                 .is_ok()
             {
                 cx.emit_custom(
-                    Event::new(RawParamEvent::ParametersChanged)
-                        .propagate(Propagation::Subtree),
+                    Event::new(RawParamEvent::ParametersChanged).propagate(Propagation::Subtree),
                 );
             }
 
@@ -143,7 +138,7 @@ impl Editor for ViziaEditor {
         });
 
         // Builds the vizia context the first time the window is opened.
-        let builder: Box<dyn FnOnce(&mut Context) + Send> = Box::new(move |cx| {
+        let builder = move |cx: &mut Context| {
             // Apply the custom stylesheet + register the bundled widget themes.
             if let Err(err) = cx.add_stylesheet(include_style!("src/assets/theme.css")) {
                 nice_error!("Failed to load stylesheet: {err:?}");
@@ -177,27 +172,29 @@ impl Editor for ViziaEditor {
             .build(cx);
 
             app(cx, gui_context.clone())
-        });
-
-        let win_desc = vizia::backend::WindowDescription {
-            title: String::from("VIZIA"),
-            inner_size: (unscaled_width, unscaled_height).into(),
-            user_scale_factor,
-            ..Default::default()
         };
 
-        let mut settings = baseview::WindowSettings::new()
-            .with_title(win_desc.title.clone())
-            .with_size(baseview::dpi::LogicalSize::new(logical_width, logical_height))
-            .with_fallback_scale_factor(fallback_scale_factor)
-            .with_gl_config(baseview::gl::GlConfig {
-                ..Default::default()
-            })
-            .with_wait_for_parent(wait_for_parent);
-
-        if let Some(parent) = &parent {
-            settings = settings.with_parent(parent);
+        let mut application = Application::new(builder)
+            .inner_size((unscaled_width, unscaled_height))
+            .user_scale_factor(user_scale_factor)
+            .with_scale_policy(
+                fallback_scale_factor
+                    .map(WindowScalePolicy::ScaleFactor)
+                    .unwrap_or(WindowScalePolicy::SystemScaleFactor),
+            )
+            .with_frame_policy(FramePolicy::Continuous)
+            .on_idle(on_idle);
+        if theming == ViziaTheming::None {
+            application = application.ignore_default_theme();
         }
+
+        let parenting = if let Some(parent) = &parent {
+            WindowParentingPolicy::attached(parent)
+        } else if wait_for_parent {
+            WindowParentingPolicy::Deferred
+        } else {
+            WindowParentingPolicy::Detached
+        };
 
         // Adapt nice-plug's `HostMethods` (its re-implementation of baseview's
         // `HostCallbacks` / `HostMainThreadCaller`) to baseview's own host API.
@@ -236,25 +233,7 @@ impl Editor for ViziaEditor {
                 })
         });
 
-        let window = Window::create_with_host(
-            settings,
-            move |ctx: WindowContext| {
-                let mut cx = Context::new();
-                cx.ignore_default_theme = theming == ViziaTheming::None;
-                cx.add_built_in_styles();
-
-                let cx = vizia::backend::BackendContext::new(cx);
-                backend::ViziaWindowHandle::new(
-                    cx,
-                    win_desc,
-                    ctx,
-                    Some(builder),
-                    Some(on_idle),
-                    true, // is_parented
-                )
-            },
-            host,
-        )?;
+        let window = application.create_window(parenting, host)?;
 
         self.vizia_state.open.store(true, Ordering::Release);
         Ok(SpawnedEditor {
