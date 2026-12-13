@@ -2,7 +2,6 @@
 
 use keyboard_types::NamedKey;
 use nice_plug_core::params::Param;
-use nice_plug_core::params::internals::ParamPtr;
 use vizia::prelude::*;
 
 use super::param_base::ParamWidgetBase;
@@ -101,7 +100,7 @@ impl ParamSlider {
         let modulated_signal = param_base.modulated_signal(cx);
 
         Self {
-            param_base,
+            param_base: param_base.clone(),
             text_input_active,
             style,
             label_override,
@@ -110,21 +109,20 @@ impl ParamSlider {
             use_scroll_wheel: true,
             scrolled_lines: 0.0,
         }
-        .build(
-            cx,
+        .build(cx, {
             ParamWidgetBase::build_view(param, move |cx, _param_data| {
                 // Bind on the style signal — style only changes when `.set_style()` is called,
                 // so this rebuilds the slider contents rarely in practice.
                 Binding::new(cx, style, move |cx| {
                     let style = style.get();
-                    let param_ptr = param_base.param_ptr();
+                    let display_base = param_base.clone();
 
                     // Derived display string. Single reactive input: the unmodulated value.
                     // SAFETY for the `ParamPtr` read: resolved from a valid `&impl Param` at
                     // widget construction; the pointer stays valid for the plugin's lifetime.
                     let display_value: Memo<String> = Memo::new(move |_| {
                         let current = unmodulated_signal.get();
-                        unsafe { param_ptr.normalized_value_to_string(current, true) }
+                        display_base.normalized_value_to_string(current, true)
                     });
 
                     // `(start_t, delta)` for the filled portion of the bar. `start_t ∈ [0, 1]`,
@@ -132,9 +130,10 @@ impl ParamSlider {
                     // reads static parameter metadata (default value, step count, step
                     // distribution) via the `ParamPtr`; those are invariant for the plugin's
                     // lifetime so they don't need to be tracked as reactive dependencies.
+                    let fill_base = param_base.clone();
                     let fill_start_delta: Memo<(f32, f32)> = Memo::new(move |_| {
                         let current = unmodulated_signal.get();
-                        Self::compute_fill_start_delta(style, param_ptr, current)
+                        Self::compute_fill_start_delta(style, &fill_base, current)
                     });
 
                     // Modulation offset bar. Reactive inputs: both unmodulated and modulated
@@ -149,6 +148,7 @@ impl ParamSlider {
                     // Only draw the text input when it's active. Otherwise overlay the label
                     // on the slider fill. Creating the textbox based on `text_input_active`
                     // lets us focus it when it gets created.
+                    let param_base = param_base.clone();
                     Binding::new(cx, text_input_active, move |cx| {
                         if text_input_active.get() {
                             Self::text_input_view(cx, display_value);
@@ -161,7 +161,7 @@ impl ParamSlider {
                                 );
                                 Self::slider_label_view(
                                     cx,
-                                    param_base,
+                                    &param_base,
                                     style,
                                     display_value,
                                     label_override,
@@ -172,8 +172,8 @@ impl ParamSlider {
                         }
                     });
                 });
-            }),
-        )
+            })
+        })
     }
 
     /// Create a text input that's shown in place of the slider.
@@ -240,7 +240,7 @@ impl ParamSlider {
     /// Create the text part of the slider. Shown on top of the fill using a `ZStack`.
     fn slider_label_view(
         cx: &mut Context,
-        param_base: ParamWidgetBase,
+        param_base: &ParamWidgetBase,
         style: ParamSliderStyle,
         display_value: Memo<String>,
         label_override: SyncSignal<Option<String>>,
@@ -294,13 +294,11 @@ impl ParamSlider {
     /// Returns `(start_t, delta)` where `start_t ∈ [0, 1]` and `delta ∈ [-1, 1]`.
     fn compute_fill_start_delta(
         style: ParamSliderStyle,
-        param_ptr: ParamPtr,
+        param_base: &ParamWidgetBase,
         current_value: f32,
     ) -> (f32, f32) {
-        // SAFETY: `param_ptr` was resolved from a valid `&impl Param` at widget construction;
-        // it stays valid for the plugin's lifetime.
-        let default_value = unsafe { param_ptr.default_normalized_value() };
-        let step_count = unsafe { param_ptr.step_count() };
+        let default_value = param_base.default_normalized_value();
+        let step_count = param_base.step_count();
         let draw_fill_from_default = matches!(style, ParamSliderStyle::Centered)
             && step_count.is_none()
             && (0.45..=0.55).contains(&default_value);
@@ -339,9 +337,8 @@ impl ParamSlider {
                 (previous_step, discrete_values.recip())
             }
             ParamSliderStyle::CurrentStep { .. } | ParamSliderStyle::CurrentStepLabeled { .. } => {
-                let previous_step =
-                    unsafe { param_ptr.previous_normalized_step(current_value, false) };
-                let next_step = unsafe { param_ptr.next_normalized_step(current_value, false) };
+                let previous_step = param_base.previous_normalized_step(current_value, false);
+                let next_step = param_base.next_normalized_step(current_value, false);
 
                 (
                     (previous_step + current_value) / 2.0,
@@ -371,6 +368,16 @@ impl ParamSlider {
                 unmodulated_normalized,
                 modulated_normalized - unmodulated_normalized,
             ),
+        }
+    }
+
+    fn end_drag(&mut self, cx: &mut EventContext) {
+        if self.drag_active {
+            self.drag_active = false;
+            self.granular_drag_status = None;
+            cx.release();
+            cx.set_active(false);
+            self.param_base.end_set_parameter(cx);
         }
     }
 
@@ -404,6 +411,10 @@ impl View for ParamSlider {
     }
 
     fn event(&mut self, cx: &mut EventContext, event: &mut Event) {
+        if cx.is_disabled() {
+            self.end_drag(cx);
+            return;
+        }
         event.map(|param_slider_event, meta| match param_slider_event {
             ParamSliderEvent::CancelTextInput => {
                 self.text_input_active.set(false);
@@ -431,6 +442,7 @@ impl View for ParamSlider {
             // won't work.
             WindowEvent::MouseDown(MouseButton::Left)
             | WindowEvent::MouseTripleClick(MouseButton::Left) => {
+                self.end_drag(cx);
                 if cx.modifiers().alt() {
                     // Alt+Click brings up a text entry dialog.
                     self.text_input_active.set(true);
@@ -473,6 +485,7 @@ impl View for ParamSlider {
             | WindowEvent::MouseDown(MouseButton::Right)
             | WindowEvent::MouseDoubleClick(MouseButton::Right)
             | WindowEvent::MouseTripleClick(MouseButton::Right) => {
+                self.end_drag(cx);
                 self.param_base.begin_set_parameter(cx);
                 self.param_base
                     .set_normalized_value(cx, self.param_base.default_normalized_value());
@@ -482,15 +495,12 @@ impl View for ParamSlider {
             }
             WindowEvent::MouseUp(MouseButton::Left) => {
                 if self.drag_active {
-                    self.drag_active = false;
-                    cx.release();
-                    cx.set_active(false);
-
-                    self.param_base.end_set_parameter(cx);
+                    self.end_drag(cx);
 
                     meta.consume();
                 }
             }
+            WindowEvent::FocusOut => self.end_drag(cx),
             WindowEvent::MouseMove(x, _y) => {
                 if self.drag_active {
                     // If shift is held, dragging is granular rather than absolute.
@@ -503,12 +513,11 @@ impl View for ParamSlider {
                                     starting_value: self.param_base.unmodulated_normalized_value(),
                                 });
 
-                        // Compensate for the DPI scale to keep the drag consistent.
+                        // Movement and bounds are both in physical pixels.
                         let start_x =
                             util::remap_current_entity_x_t(cx, granular_drag_status.starting_value);
-                        let delta_x = ((*x - granular_drag_status.starting_x_coordinate)
-                            * GRANULAR_DRAG_MULTIPLIER)
-                            * cx.scale_factor();
+                        let delta_x = (*x - granular_drag_status.starting_x_coordinate)
+                            * GRANULAR_DRAG_MULTIPLIER;
 
                         self.set_normalized_value_drag(
                             cx,
@@ -612,15 +621,114 @@ impl ParamSliderExt for Handle<'_, ParamSlider> {
 mod tests {
     use super::*;
     use crate::widgets::param_registry::ParamRegistry;
-    use nice_plug_core::params::{FloatParam, range::FloatRange};
+
+    #[test]
+    fn disabled_slider_ignores_edits_and_ends_an_active_drag() {
+        use crate::widgets::{RawParamEvent, test_params::ParamEventLog};
+        let owner = crate::widgets::test_params::owner();
+        let mut context = Context::new();
+        ParamRegistry::with_params(owner.clone()).build(&mut context);
+        let mut events = Context::new();
+        ParamEventLog::default().build(&mut events);
+        let disabled = Element::new(&mut events).disabled(true).entity();
+        ParamSlider::new(&mut context, &owner.gain).modify(|slider| {
+            let mut cx = EventContext::new_with_current(&mut events, disabled);
+            for event in [
+                WindowEvent::MouseDown(MouseButton::Left),
+                WindowEvent::MouseDown(MouseButton::Right),
+                WindowEvent::MouseScroll(0.0, 1.0),
+            ] {
+                slider.event(&mut cx, &mut Event::new(event));
+                assert!(!slider.drag_active);
+            }
+            slider.drag_active = true;
+            slider.event(&mut cx, &mut Event::new(WindowEvent::MouseMove(50.0, 0.0)));
+            assert!(!slider.drag_active);
+        });
+        vizia::events::EventManager::new().flush_events(&mut events, |_| {});
+        assert!(matches!(
+            events.data::<ParamEventLog>().0.as_slice(),
+            [RawParamEvent::EndSetParameter(_)]
+        ));
+    }
+
+    #[test]
+    fn fine_drag_has_the_same_sensitivity_at_each_dpi() {
+        use crate::widgets::{RawParamEvent, test_params::ParamEventLog};
+        for scale in [1.0_f32, 2.0] {
+            let owner = crate::widgets::test_params::owner();
+            let mut context = Context::new();
+            ParamRegistry::with_params(owner.clone()).build(&mut context);
+            let mut backend = vizia::backend::BackendContext::new(Context::new());
+            backend.set_scale_factor(scale as f64);
+            *backend.modifiers() = Modifiers::SHIFT;
+            let mut events = backend.0;
+            ParamEventLog::default().build(&mut events);
+            ParamSlider::new(&mut context, &owner.gain).modify(|slider| {
+                slider.drag_active = true;
+                slider.granular_drag_status = Some(GranularDragStatus {
+                    starting_x_coordinate: 50.0 * scale,
+                    starting_value: 0.5,
+                });
+                let mut cx = EventContext::new(&mut events);
+                cx.cache.set_bounds(
+                    cx.current(),
+                    BoundingBox {
+                        x: 0.0,
+                        y: 0.0,
+                        w: 100.0 * scale,
+                        h: 30.0 * scale,
+                    },
+                );
+                slider.event(
+                    &mut cx,
+                    &mut Event::new(WindowEvent::MouseMove(70.0 * scale, 0.0)),
+                );
+            });
+            vizia::events::EventManager::new().flush_events(&mut events, |_| {});
+            let log = &events.data::<ParamEventLog>().0;
+            let [RawParamEvent::SetParameterNormalized(_, value)] = log.as_slice() else {
+                panic!("expected one parameter change, got {log:?}");
+            };
+            assert!((*value - 0.52).abs() < 1e-6, "scale {scale}: {value}");
+        }
+    }
+
+    #[test]
+    fn resetting_during_drag_ends_the_drag() {
+        let owner = crate::widgets::test_params::owner();
+        let parameter = &owner.gain;
+        let mut context = Context::new();
+        ParamRegistry::with_params(owner.clone()).build(&mut context);
+        let mut events = Context::new();
+        ParamSlider::new(&mut context, parameter).modify(|slider| {
+            let mut cx = EventContext::new(&mut events);
+            slider.event(
+                &mut cx,
+                &mut Event::new(WindowEvent::MouseDown(MouseButton::Left)),
+            );
+            assert!(slider.drag_active);
+            slider.event(
+                &mut cx,
+                &mut Event::new(WindowEvent::MouseDown(MouseButton::Right)),
+            );
+            assert!(!slider.drag_active);
+            slider.event(
+                &mut cx,
+                &mut Event::new(WindowEvent::MouseUp(MouseButton::Left)),
+            );
+            assert!(!slider.drag_active);
+        });
+    }
 
     #[test]
     fn scroll_rejects_nonfinite_deltas_and_bounds_large_events() {
-        let parameter = FloatParam::new("Test", 0.5, FloatRange::Linear { min: 0.0, max: 1.0 });
+        let owner = crate::widgets::test_params::owner();
+        let parameter = &owner.gain;
         let mut context = Context::new();
-        ParamRegistry::new().build(&mut context);
+        ParamRegistry::with_params(owner.clone()).build(&mut context);
         let mut event_context = Context::new();
-        ParamSlider::new(&mut context, &parameter).modify(|slider| {
+        ParamSlider::new(&mut context, parameter).modify(|slider| {
             let mut cx = EventContext::new(&mut event_context);
             for delta in [
                 f32::NAN,

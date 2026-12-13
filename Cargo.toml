@@ -1,6 +1,6 @@
 [package]
 name = "nice-plug-vizia"
-version = "0.5.1"
+version = "0.5.2"
 edition = "2024"
 authors = ["George Atkinson <geom3trik@vizia.dev>", "Michał Kalbarczyk <fazibear@gmail.com>"]
 license = "MIT"

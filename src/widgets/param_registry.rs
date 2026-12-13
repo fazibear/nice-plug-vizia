@@ -1,4 +1,4 @@
-//! Bridge between nice-plug's pull-based [`Param`] model and vizia's push-based
+//! Bridge between nice-plug's pull-based [`Param`][nice_plug_core::params::Param] model and vizia's push-based
 //! [`SyncSignal`] reactive graph.
 //!
 //! nice-plug exposes parameters through [`ParamPtr`] — stable opaque handles whose current
@@ -13,16 +13,16 @@
 //! access and reuses them on subsequent accesses.
 //!
 //! The editor side is responsible for flushing current values from [`ParamPtr`]s into the
-//! registry's signals whenever nice-plug reports a parameter change through the editor handle.
+//! registry's signals on the next idle tick after nice-plug reports parameter changes.
 //! See [`ParamRegistry::flush_all`].
 //!
 //! The type is cheaply `Clone` (it's an `Arc` internally), so the editor can keep its own
 //! handle for flushing while also installing a clone as a vizia [`Model`] for widget lookup.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use nice_plug_core::params::internals::ParamPtr;
+use nice_plug_core::params::{Params, internals::ParamPtr};
 use parking_lot::Mutex;
 use vizia::prelude::*;
 
@@ -47,6 +47,8 @@ pub struct ParamRegistry {
 }
 
 struct ParamRegistryInner {
+    _params: Option<Arc<dyn Params>>,
+    parameters: HashSet<ParamPtr>,
     /// Lazily populated map of `(ParamPtr, axis)` → signal.
     ///
     /// Locked briefly during widget construction and editor-handle parameter updates.
@@ -54,13 +56,39 @@ struct ParamRegistryInner {
 }
 
 impl ParamRegistry {
-    /// Creates an empty registry.
+    /// Creates an empty registry. Use [`Self::with_params`] before accessing parameters.
     pub fn new() -> Self {
         Self {
             inner: Arc::new(ParamRegistryInner {
+                _params: None,
+                parameters: HashSet::new(),
                 signals: Mutex::new(HashMap::new()),
             }),
         }
+    }
+
+    /// Retain the parameter owner and allow access only to its registered parameters.
+    pub fn with_params(params: Arc<dyn Params>) -> Self {
+        let parameters = params
+            .param_map()
+            .into_iter()
+            .map(|(_, pointer, _)| pointer)
+            .collect();
+        Self {
+            inner: Arc::new(ParamRegistryInner {
+                _params: Some(params),
+                parameters,
+                signals: Mutex::new(HashMap::new()),
+            }),
+        }
+    }
+
+    pub(crate) fn checked_ptr(&self, pointer: ParamPtr) -> ParamPtr {
+        *self
+            .inner
+            .parameters
+            .get(&pointer)
+            .expect("parameter does not belong to this editor's retained Params owner")
     }
 
     /// Drop all cached signals.
@@ -71,14 +99,14 @@ impl ParamRegistry {
         self.inner.signals.lock().clear();
     }
 
-    /// Returns the signal tracking `param_ptr`'s value on the given `axis`, creating it
-    /// (initialised from the current unsafe `ParamPtr` value) if it does not yet exist.
+    /// Returns the signal tracking an owned parameter, creating it if needed.
+    /// Panics if the pointer is not in the retained owner's parameter map.
     pub fn signal(&self, param_ptr: ParamPtr, axis: ParamAxis) -> SyncSignal<f32> {
+        let param_ptr = self.checked_ptr(param_ptr);
         let mut signals = self.inner.signals.lock();
 
         *signals.entry((param_ptr, axis)).or_insert_with(|| {
-            // SAFETY: `param_ptr` was resolved from a valid `&impl Param` at widget
-            // construction; it stays valid for the plugin's lifetime.
+            // SAFETY: checked against the parameter map whose owner this registry retains.
             let initial = unsafe {
                 match axis {
                     ParamAxis::Modulated => param_ptr.modulated_normalized_value(),
@@ -120,7 +148,9 @@ impl ParamRegistry {
     /// of its registered axis signals (modulated + unmodulated).
     ///
     /// Axes with no signal registered for this parameter are silently skipped.
+    /// Panics if the parameter does not belong to the retained owner.
     pub fn flush_one(&self, param_ptr: ParamPtr) {
+        let param_ptr = self.checked_ptr(param_ptr);
         let signals = self.inner.signals.lock();
 
         for axis in [ParamAxis::Modulated, ParamAxis::Unmodulated] {
@@ -149,13 +179,22 @@ impl Model for ParamRegistry {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nice_plug_core::params::{FloatParam, Param, range::FloatRange};
+    use nice_plug_core::params::Param;
+
+    #[test]
+    #[should_panic(expected = "parameter does not belong")]
+    fn invalid_pointer_is_rejected_before_it_is_read() {
+        let owner = crate::widgets::test_params::owner();
+        let registry = ParamRegistry::with_params(owner);
+        registry.modulated(ParamPtr::FloatParam(std::ptr::null_mut()));
+    }
 
     #[test]
     fn host_changes_reach_registered_signals() {
-        let parameter = FloatParam::new("Test", 0.5, FloatRange::Linear { min: 0.0, max: 1.0 });
+        let owner = crate::widgets::test_params::owner();
+        let parameter = &owner.gain;
         let _context = Context::new();
-        let registry = ParamRegistry::new();
+        let registry = ParamRegistry::with_params(owner.clone());
         let value = registry.unmodulated(parameter.as_ptr());
         // SAFETY: the parameter outlives the registry and its signal.
         unsafe {

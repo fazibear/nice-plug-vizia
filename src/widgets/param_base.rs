@@ -17,14 +17,12 @@ use super::param_registry::{ParamAxis, ParamRegistry};
 /// shared across every widget that targets the same parameter, so binding a label and a knob to
 /// the same parameter costs a single `SyncSignal<f32>`.
 ///
-/// `ParamWidgetBase` is `Copy` because its entire state is a [`ParamPtr`]. Widgets can freely
-/// capture a copy into any `'static` closure (e.g. a `Binding::new` builder) without dragging a
-/// borrow of the user's `Params` struct along with it.
-#[derive(Clone, Copy)]
+/// Cloning a base retains the parameter owner, so it remains valid after the editor closes.
+#[derive(Clone)]
 pub struct ParamWidgetBase {
-    /// Opaque handle to the parameter. Stable for the lifetime of the plugin; `Copy`, so safe to
-    /// reuse across widget instances.
+    /// Validated pointer into the parameter owner retained by `registry`.
     param_ptr: ParamPtr,
+    registry: ParamRegistry,
 }
 
 /// Data and signal accessors passed to the build closure in
@@ -87,9 +85,9 @@ macro_rules! param_ptr_forward(
 );
 
 impl ParamWidgetBase {
-    /// Creates a [`ParamWidgetBase`] for the given parameter. The reference is only used at
-    /// construction time to resolve the parameter's opaque [`ParamPtr`] — the widget does not
-    /// keep a borrow of it. Callers typically pass a field of their `Params` struct, e.g.
+    /// Creates a [`ParamWidgetBase`] for a parameter belonging to the editor's retained owner.
+    /// Panics if the parameter is not in that owner's parameter map. The widget retains the
+    /// owner instead of borrowing the parameter. Callers typically pass a field of their `Params` struct, e.g.
     /// `ParamSlider::new(cx, &params.gain)`.
     ///
     /// Parameter changes are handled by emitting [`ParamEvent`](super::ParamEvent)s, which are
@@ -111,9 +109,11 @@ impl ParamWidgetBase {
     ///     // `ParamWidgetBase::view` / `build_view` calls ...
     /// }
     /// ```
-    pub fn new<P: Param>(_cx: &Context, param: &P) -> Self {
+    pub fn new<P: Param>(cx: &Context, param: &P) -> Self {
+        let registry = registry(cx).clone();
         Self {
-            param_ptr: param.as_ptr(),
+            param_ptr: registry.checked_ptr(param.as_ptr()),
+            registry,
         }
     }
 
@@ -121,8 +121,8 @@ impl ParamWidgetBase {
     /// [`ParamWidgetData`] that gives typed access to the parameter (for static metadata) and
     /// signals for binding live values.
     ///
-    /// `param` only needs to outlive the call; the `'a` lifetime is carried through
-    /// [`ParamWidgetData`] so the builder closure can safely borrow it.
+    /// The builder borrows typed metadata; signal access validates the pointer against
+    /// the editor's retained parameter owner.
     pub fn view<'a, P, F, R>(cx: &mut Context, param: &'a P, content: F) -> R
     where
         P: Param + 'static,
@@ -136,7 +136,7 @@ impl ParamWidgetBase {
     }
 
     /// Shorthand for [`view`](Self::view) that returns a builder closure suitable for
-    /// [`View::build`](vizia::prelude::View::build).
+    /// [`View::build`].
     pub fn build_view<'a, P, F, R>(param: &'a P, content: F) -> impl FnOnce(&mut Context) -> R + 'a
     where
         P: Param + 'static,
@@ -147,18 +147,18 @@ impl ParamWidgetBase {
 
     /// Returns the signal tracking this widget's parameter on the given axis. Widgets can bind
     /// view properties to this signal directly, or wrap it in a [`Memo`] for derived views.
-    pub fn signal(&self, cx: &Context, axis: ParamAxis) -> SyncSignal<f32> {
-        registry(cx).signal(self.param_ptr, axis)
+    pub fn signal(&self, _cx: &Context, axis: ParamAxis) -> SyncSignal<f32> {
+        self.registry.signal(self.param_ptr, axis)
     }
 
     /// Shorthand for `signal(cx, ParamAxis::Modulated)` — the value most widgets want to display.
-    pub fn modulated_signal(&self, cx: &Context) -> SyncSignal<f32> {
-        registry(cx).modulated(self.param_ptr)
+    pub fn modulated_signal(&self, _cx: &Context) -> SyncSignal<f32> {
+        self.registry.modulated(self.param_ptr)
     }
 
     /// Shorthand for `signal(cx, ParamAxis::Unmodulated)`.
-    pub fn unmodulated_signal(&self, cx: &Context) -> SyncSignal<f32> {
-        registry(cx).unmodulated(self.param_ptr)
+    pub fn unmodulated_signal(&self, _cx: &Context) -> SyncSignal<f32> {
+        self.registry.unmodulated(self.param_ptr)
     }
 
     /// The [`ParamPtr`] backing this widget. Usually not needed directly.
@@ -214,4 +214,37 @@ impl ParamWidgetBase {
 /// not created via [`create_vizia_editor`](crate::create_vizia_editor).
 fn registry(cx: &Context) -> &ParamRegistry {
     cx.data::<ParamRegistry>()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base_and_its_clones_retain_the_owner_after_context_drops() {
+        let owner = crate::widgets::test_params::owner();
+        let weak = std::sync::Arc::downgrade(&owner);
+        let mut cx = Context::new();
+        ParamRegistry::with_params(owner.clone()).build(&mut cx);
+        let base = ParamWidgetBase::new(&cx, &owner.gain);
+        let cloned = base.clone();
+        drop(owner);
+        drop(cx);
+        drop(base);
+        assert!(weak.upgrade().is_some());
+        assert_eq!(cloned.name(), "Test");
+        assert_eq!(cloned.unmodulated_normalized_value(), 0.5);
+        drop(cloned);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    #[should_panic(expected = "parameter does not belong")]
+    fn base_rejects_an_unrelated_parameter() {
+        let owner = crate::widgets::test_params::owner();
+        let other = crate::widgets::test_params::owner();
+        let mut cx = Context::new();
+        ParamRegistry::with_params(owner).build(&mut cx);
+        ParamWidgetBase::new(&cx, &other.gain);
+    }
 }

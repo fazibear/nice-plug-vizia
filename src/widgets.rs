@@ -32,7 +32,7 @@ pub use peak_meter::PeakMeter;
 pub use resize_handle::GlobalScaleResizeHandle;
 
 /// Register the default theme for the widgets exported by this module. This is automatically called
-/// for you when using [`create_vizia_editor()`][super::create_vizia_editor()].
+/// for you with the custom theme when using [`create_vizia_editor()`][super::create_vizia_editor()].
 pub fn register_theme(cx: &mut Context) {
     if let Err(err) = cx.add_stylesheet(include_style!("src/assets/widgets.css")) {
         nice_error!("Failed to load stylesheet: {err:?}")
@@ -44,7 +44,7 @@ pub fn register_theme(cx: &mut Context) {
 /// events are automatically handled by `nice_plug_vizia`.
 ///
 /// Call the [`upcast()`][Self::upcast()] method to be able to emit this event through an
-/// [`EventContext`][EventContext].
+/// [`EventContext`].
 #[derive(Debug, Clone, Copy)]
 pub enum ParamEvent<'a, P: Param> {
     /// Begin an automation gesture for a parameter.
@@ -131,13 +131,17 @@ impl Model for WindowModel {
             }
         });
 
-        event.map(|window_event, _| match window_event {
+        event.map(|window_event, meta| match window_event {
             WindowEvent::SetSize(size) => {
                 self.vizia_state
                     .set_inner_logical_size((size.width, size.height));
             }
             WindowEvent::SetUserScale(factor) => {
-                self.vizia_state.set_user_scale_factor(*factor);
+                if crate::valid_scale_factor(*factor) {
+                    self.vizia_state.set_user_scale_factor(*factor);
+                } else {
+                    meta.consume();
+                }
             }
             _ => {}
         });
@@ -166,5 +170,76 @@ impl<P: Param> ParamEvent<'_, P> {
     /// TODO: Think of a better, clearer term for this
     pub fn upcast(self) -> RawParamEvent {
         self.into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_zoom_events_are_consumed_before_reaching_the_backend() {
+        let state = ViziaState::new((200, 100));
+        let mut context = Context::new();
+        WindowModel {
+            vizia_state: state.clone(),
+        }
+        .build(&mut context);
+        for factor in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            EventContext::new(&mut context).emit(WindowEvent::SetUserScale(factor));
+        }
+        let mut forwarded = Vec::new();
+        vizia::events::EventManager::new().flush_events(&mut context, |event| {
+            if let WindowEvent::SetUserScale(factor) = event {
+                forwarded.push(*factor);
+            }
+        });
+        assert!(forwarded.is_empty());
+        assert_eq!(state.user_scale_factor(), 1.0);
+        EventContext::new(&mut context).emit(WindowEvent::SetUserScale(1.5));
+        vizia::events::EventManager::new().flush_events(&mut context, |event| {
+            if let WindowEvent::SetUserScale(factor) = event {
+                forwarded.push(*factor);
+            }
+        });
+        assert_eq!(forwarded, [1.5]);
+        assert_eq!(state.user_scale_factor(), 1.5);
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_params {
+    use super::*;
+    use nice_plug_core::params::{BoolParam, FloatParam, Params, range::FloatRange};
+
+    #[derive(Default)]
+    pub struct ParamEventLog(pub Vec<RawParamEvent>);
+
+    impl Model for ParamEventLog {
+        fn event(&mut self, _cx: &mut EventContext, event: &mut Event) {
+            event.map(|value: &RawParamEvent, _| self.0.push(*value));
+        }
+    }
+
+    pub struct TestParams {
+        pub gain: FloatParam,
+        pub toggle: BoolParam,
+    }
+
+    // SAFETY: both pointers refer to fields retained at stable addresses by Arc<TestParams>.
+    unsafe impl Params for TestParams {
+        fn param_map(&self) -> Vec<(String, ParamPtr, String)> {
+            vec![
+                ("gain".into(), self.gain.as_ptr(), String::new()),
+                ("toggle".into(), self.toggle.as_ptr(), String::new()),
+            ]
+        }
+    }
+
+    pub fn owner() -> Arc<TestParams> {
+        Arc::new(TestParams {
+            gain: FloatParam::new("Test", 0.5, FloatRange::Linear { min: 0.0, max: 1.0 }),
+            toggle: BoolParam::new("Test", false),
+        })
     }
 }

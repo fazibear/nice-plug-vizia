@@ -87,7 +87,26 @@ styles the optional text field.
 ## Building Examples
 
 ```
-cargo +nightly xtask bundle gain_gui --release
+cargo +stable xtask bundle gain_gui --release
 ```
 
 The outputs will be placed in the `target\bundled` directory.
+
+Pass the parameter owner once when creating the editor:
+
+```rust,ignore
+create_vizia_editor(state, theming, params.clone(), move |cx, _| {
+    ParamSlider::new(cx, &params.gain);
+});
+```
+
+Widget constructors and registry access are safe. They reject parameters outside the
+retained owner's parameter map before reading them. `ParamWidgetBase` retains that
+owner and implements `Clone` rather than `Copy`; custom widgets should clone it when
+sharing it between closures. For a manually constructed context, install
+`ParamRegistry::with_params(params.clone())` as its model.
+
+`ViziaTheming::Custom` loads the adapter styles, `Builtin` loads only Vizia's theme,
+and `None` disables both. To bundle a font, call
+`cx.load_font_mem(include_bytes!("path/to/font.ttf"))` in the GUI builder and select
+its family in CSS or with `.font_family(...)`.

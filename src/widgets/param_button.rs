@@ -6,7 +6,7 @@ use vizia::prelude::*;
 use super::param_base::ParamWidgetBase;
 
 /// A toggleable button that integrates with NIH-plug's [`Param`] types. Only makes sense with
-/// [`BoolParam`][nice_plug::prelude::BoolParam]s. Clicking the button toggles between the
+/// [`BoolParam`][nice_plug_core::params::BoolParam]s. Clicking the button toggles between the
 /// parameter's minimum and maximum value. The `:checked` pseudoclass indicates whether the
 /// button is currently pressed.
 pub struct ParamButton {
@@ -42,8 +42,7 @@ impl ParamButton {
             label_override,
             scrolled_lines: 0.0,
         }
-        .build(
-            cx,
+        .build(cx, {
             ParamWidgetBase::build_view(param, move |cx, param_data| {
                 let param_name = param_data.param().name().to_owned();
                 // Derived label text: either the `.with_label(...)` override when set, or the
@@ -53,8 +52,8 @@ impl ParamButton {
                 let text: Memo<String> =
                     Memo::new(move |_| label_override.get().unwrap_or_else(|| param_name.clone()));
                 Label::new(cx, text).hoverable(false);
-            }),
-        )
+            })
+        })
         // `:checked` pseudo-class when the button is on. Uses modulated value — there's no
         // convenient way to display both modulated and unmodulated for a button.
         .checked(modulated_signal.map(|v| *v >= 0.5))
@@ -77,6 +76,9 @@ impl View for ParamButton {
     }
 
     fn event(&mut self, cx: &mut EventContext, event: &mut Event) {
+        if cx.is_disabled() {
+            return;
+        }
         event.map(|window_event, meta| match window_event {
             // We don't need special double and triple click handling
             WindowEvent::MouseDown(MouseButton::Left)
@@ -87,7 +89,10 @@ impl View for ParamButton {
             }
             WindowEvent::MouseScroll(_scroll_x, scroll_y) if self.use_scroll_wheel => {
                 // A regular scroll wheel sends ±1; smooth-scrolling trackpads send anything.
-                self.scrolled_lines += scroll_y;
+                if !scroll_y.is_finite() {
+                    return;
+                }
+                self.scrolled_lines = (self.scrolled_lines + scroll_y).clamp(-100.0, 100.0);
 
                 if self.scrolled_lines.abs() >= 1.0 {
                     self.param_base.begin_set_parameter(cx);
@@ -100,6 +105,7 @@ impl View for ParamButton {
                         self.scrolled_lines += 1.0;
                     }
 
+                    self.scrolled_lines %= 1.0;
                     self.param_base.end_set_parameter(cx);
                 }
 
@@ -136,5 +142,59 @@ impl ParamButtonExt for Handle<'_, ParamButton> {
         self.modify(|param_button: &mut ParamButton| {
             param_button.label_override.set(Some(value.into()));
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::widgets::param_registry::ParamRegistry;
+
+    #[test]
+    fn disabled_button_ignores_clicks_and_scrolling() {
+        use crate::widgets::test_params::ParamEventLog;
+        let owner = crate::widgets::test_params::owner();
+        let mut context = Context::new();
+        ParamRegistry::with_params(owner.clone()).build(&mut context);
+        let mut events = Context::new();
+        ParamEventLog::default().build(&mut events);
+        let disabled = Element::new(&mut events).disabled(true).entity();
+        ParamButton::new(&mut context, &owner.toggle).modify(|button| {
+            let mut cx = EventContext::new_with_current(&mut events, disabled);
+            for event in [
+                WindowEvent::MouseDown(MouseButton::Left),
+                WindowEvent::MouseDoubleClick(MouseButton::Left),
+                WindowEvent::MouseScroll(0.0, 1.0),
+            ] {
+                button.event(&mut cx, &mut Event::new(event));
+            }
+        });
+        vizia::events::EventManager::new().flush_events(&mut events, |_| {});
+        assert!(events.data::<ParamEventLog>().0.is_empty());
+    }
+
+    #[test]
+    fn scroll_keeps_only_fractional_movement_and_rejects_nonfinite_input() {
+        let owner = crate::widgets::test_params::owner();
+        let parameter = &owner.toggle;
+        let mut context = Context::new();
+        ParamRegistry::with_params(owner.clone()).build(&mut context);
+        let mut events = Context::new();
+        ParamButton::new(&mut context, parameter).modify(|button| {
+            let mut cx = EventContext::new(&mut events);
+            for (delta, remainder) in [
+                (10.5, 0.5),
+                (-1.0, -0.5),
+                (f32::NAN, -0.5),
+                (f32::INFINITY, -0.5),
+                (-0.5, 0.0),
+            ] {
+                button.event(
+                    &mut cx,
+                    &mut Event::new(WindowEvent::MouseScroll(0.0, delta)),
+                );
+                assert_eq!(button.scrolled_lines, remainder);
+            }
+        });
     }
 }

@@ -14,12 +14,7 @@ impl GenericUi {
     /// Creates a new [`GenericUi`] for all parameters on the given `Params` object. Use
     /// [`new_custom`](Self::new_custom) to decide which widget gets used for each parameter.
     ///
-    /// `params` only needs to outlive the call (not the whole widget lifetime): the builder
-    /// calls `params.param_map()` once up-front to enumerate the parameters and never holds
-    /// onto `params` after that. The individual parameter widgets (e.g. [`ParamSlider`]) are
-    /// constructed via `unsafe { &*p }` off of the `ParamPtr`s returned by `param_map`, which
-    /// relies on the plugin's `Arc<Params>` outliving the editor — same as everywhere else in
-    /// vizia-plug.
+    /// Keep the plugin's `Arc<Params>` alive for the lifetime of the editor and its registry.
     ///
     /// Wrap this in a [`ScrollView`] for plugins with long parameter lists:
     ///
@@ -34,17 +29,19 @@ impl GenericUi {
         Ps: Params + 'static,
     {
         // Basic styling is done in the `theme.css` style sheet.
-        Self::new_custom(cx, params, move |cx, param_ptr| {
-            HStack::new(cx, |cx| {
-                // Align this on the right
-                // `Label::new` takes `impl Res<T> + 'static` — `param_ptr.name()` returns
-                // a borrowed `&str`, so we own it here for the static-lifetime bound.
-                Label::new(cx, unsafe { param_ptr.name() }.to_owned()).class("label");
+        {
+            Self::new_custom(cx, params, move |cx, param_ptr| {
+                HStack::new(cx, |cx| {
+                    // Align this on the right
+                    // `Label::new` takes `impl Res<T> + 'static` — `param_ptr.name()` returns
+                    // a borrowed `&str`, so we own it here for the static-lifetime bound.
+                    Label::new(cx, unsafe { param_ptr.name() }.to_owned()).class("label");
 
-                Self::draw_widget(cx, param_ptr);
+                    Self::draw_widget(cx, param_ptr);
+                })
+                .class("row");
             })
-            .class("row");
-        })
+        }
     }
 
     /// Creates a new [`GenericUi`] using a custom closure that draws the widget for each
@@ -60,6 +57,9 @@ impl GenericUi {
         Self.build(cx, |cx| {
             let param_map = params.param_map();
             for (_, param_ptr, _) in param_map {
+                let param_ptr = cx
+                    .data::<super::param_registry::ParamRegistry>()
+                    .checked_ptr(param_ptr);
                 let flags = unsafe { param_ptr.flags() };
                 if flags.contains(ParamFlags::HIDE_IN_GENERIC_UI) {
                     continue;
@@ -76,6 +76,9 @@ impl GenericUi {
         // SAFETY: the `*mut P` raw pointers inside `ParamPtr` come from the plugin's pinned
         // `Params` struct (held behind an `Arc`), so the `&P` borrows below are valid for the
         // plugin's entire lifetime.
+        let param_ptr = cx
+            .data::<super::param_registry::ParamRegistry>()
+            .checked_ptr(param_ptr);
         let handle = unsafe {
             match param_ptr {
                 ParamPtr::FloatParam(p) => ParamSlider::new(cx, &*p),

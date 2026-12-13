@@ -39,7 +39,7 @@ impl Default for Gain {
             params: Arc::new(GainParams::default()),
 
             peak_meter_decay_weight: 1.0,
-            peak_meter: Arc::new(AtomicF32::new(util::MINUS_INFINITY_DB)),
+            peak_meter: Arc::new(AtomicF32::new(0.0)),
         }
     }
 }
@@ -127,19 +127,12 @@ impl Plugin for Gain {
         _context: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
         for channel_samples in buffer.iter_samples() {
-            let mut amplitude = 0.0;
-            let num_samples = channel_samples.len();
-
             let gain = self.params.gain.smoothed.next();
-            for sample in channel_samples {
-                *sample *= gain;
-                amplitude += *sample;
-            }
+            let amplitude = apply_gain_and_peak(channel_samples, gain);
 
             // To save resources, a plugin can (and probably should!) only perform expensive
             // calculations that are only displayed on the GUI while the GUI is open
             if self.params.editor_state.is_open() {
-                amplitude = (amplitude / num_samples as f32).abs();
                 let current_peak_meter = self.peak_meter.load(std::sync::atomic::Ordering::Relaxed);
                 let new_peak_meter = if amplitude > current_peak_meter {
                     amplitude
@@ -154,6 +147,29 @@ impl Plugin for Gain {
         }
 
         ProcessStatus::Normal
+    }
+}
+
+fn apply_gain_and_peak<'a>(samples: impl IntoIterator<Item = &'a mut f32>, gain: f32) -> f32 {
+    let mut peak = 0.0_f32;
+    for sample in samples {
+        *sample *= gain;
+        peak = peak.max(sample.abs());
+    }
+    peak
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peak_does_not_cancel_or_average_channels() {
+        for mut samples in [[1.0, -1.0], [1.0, 0.0], [0.0, 0.0]] {
+            let expected = if samples[0] == 0.0 { 0.0 } else { 0.5 };
+            assert_eq!(apply_gain_and_peak(&mut samples, 0.5), expected);
+        }
+        assert_eq!(apply_gain_and_peak(std::iter::empty(), 1.0), 0.0);
     }
 }
 

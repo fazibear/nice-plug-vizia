@@ -45,19 +45,20 @@ impl ParamKnob {
         let entry = SyncSignal::new(false);
         let value = base.modulated_signal(cx);
         let unmodulated = base.unmodulated_signal(cx);
+        let name = base.name().to_owned();
         Self {
-            base,
+            base: base.clone(),
             entry,
             allow_entry: true,
             scroll: true,
             drag: None,
             scrolled_lines: 0.0,
         }
-        .build(
-            cx,
+        .build(cx, {
             ParamWidgetBase::build_view(param, move |cx, _| {
                 Binding::new(cx, entry, move |cx| {
                     if entry.get() {
+                        let base = base.clone();
                         let display = Memo::new(move |_| {
                             base.normalized_value_to_string(unmodulated.get(), true)
                         });
@@ -88,12 +89,12 @@ impl ParamKnob {
                             .height(Stretch(1.0));
                     }
                 });
-            }),
-        )
+            })
+        })
         .focusable(true)
         .navigable(true)
         .role(Role::Slider)
-        .name(base.name().to_owned())
+        .name(name)
         .numeric_value(value.map(|value| f64::from(*value) * 100.0))
     }
     fn end_drag(&mut self, cx: &mut EventContext) {

@@ -23,8 +23,8 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install nightly Rust toolchain
-        uses: dtolnay/rust-toolchain@nightly
+      - name: Install latest stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
 
       - name: Install Linux audio and GUI dev packages
         if: runner.os == 'Linux'
@@ -47,5 +47,8 @@ jobs:
             libxrandr-dev \
             pkg-config
 
+      - name: Run workspace tests
+        run: cargo +stable test --workspace
+
       - name: Run bundle command
-        run: cargo +nightly xtask bundle gain_gui
+        run: cargo +stable xtask bundle gain_gui

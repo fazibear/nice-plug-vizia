@@ -6,7 +6,7 @@
 use crossbeam::atomic::AtomicCell;
 use nice_plug_core::context::gui::GuiContext;
 use nice_plug_core::editor::ResizeHint;
-use nice_plug_core::params::persist::PersistentField;
+use nice_plug_core::params::{Params, persist::PersistentField};
 use serde::{Deserialize, Serialize};
 use std::fmt::Debug;
 use std::sync::Arc;
@@ -23,7 +23,7 @@ pub mod widgets;
 
 use widgets::param_registry::ParamRegistry;
 
-/// Create an [`Editor`] instance using a [`vizia`][::vizia] GUI. The [`ViziaState`] passed to this
+/// Create an [`Editor`][nice_plug_core::editor::Editor] instance using a [`vizia`] GUI. The [`ViziaState`] passed to this
 /// function contains the GUI's initial size and user scale factor, and both are kept in sync
 /// whenever the host resizes the GUI or the GUI emits [`WindowEvent::SetSize`] or
 /// [`WindowEvent::SetUserScale`]. You can also use this to know if the GUI is open, so you can
@@ -34,20 +34,20 @@ use widgets::param_registry::ParamRegistry;
 /// The [`GuiContext`] is also passed to the app function. This is only meant for saving and
 /// restoring state as part of your plugin's preset handling. You should not interact with this
 /// directly to set parameters. Use the [`ParamEvent`][widgets::ParamEvent]s to change parameter
-/// values, and [`GuiContextEvent`] to trigger window resizes.
+/// values, and [`GuiContextEvent`][widgets::GuiContextEvent] to trigger window resizes.
 ///
-/// The `theming` argument controls what level of theming to apply. If you use
-/// [`ViziaTheming::Custom`], then you **need** to call
-/// [`nice_plug_vizia::assets::register_noto_sans_light()`][assets::register_noto_sans_light()] at
-/// the start of your app function. Vizia's included fonts are also not registered by default. If
-/// you use the Roboto font that normally comes with Vizia or any of its emoji or icon fonts, you
-/// also need to register those using the functions in
-/// [`nice_plug_vizia::vizia_assets`][crate::vizia_assets].
+/// `params` is retained by the editor and its widgets. Parameter access is checked
+/// against this owner's parameter map before any pointer is read.
+///
+/// The `theming` argument selects built-in, custom, or no styles. To bundle a custom
+/// font, call `cx.load_font_mem(include_bytes!("path/to/font.ttf"))` in the app builder,
+/// then select its family in your stylesheet or with `.font_family(...)`.
 ///
 /// See [VIZIA](https://github.com/vizia/vizia)'s repository for examples on how to use this.
 pub fn create_vizia_editor<F>(
     vizia_state: Arc<ViziaState>,
     theming: ViziaTheming,
+    params: Arc<dyn Params>,
     app: F,
 ) -> Option<ViziaEditor>
 where
@@ -61,7 +61,7 @@ where
         scaling_ctx: editor::SystemScalingContext::new(),
 
         emit_parameters_changed_event: Arc::new(AtomicBool::new(false)),
-        param_registry: ParamRegistry::new(),
+        param_registry: ParamRegistry::with_params(params),
         key_inject: editor::KeyInjectState::new(),
     })
 }
@@ -71,14 +71,9 @@ where
 pub enum ViziaTheming {
     /// Disable both `nice_plug_vizia`'s and vizia's built-in theming.
     None,
-    /// Disable `nice_plug_vizia`'s custom theming. Vizia's included fonts are also not registered by
-    /// default. If you use the Roboto font that normally comes with Vizia or any of its emoji or
-    /// icon fonts, you need to register those using the functions in
-    /// [`nice_plug_vizia::vizia_assets`][crate::vizia_assets].
+    /// Use only Vizia's built-in theme.
     Builtin,
-    /// Apply `nice_plug_vizia`'s custom theming. This is the default. You **need** to call
-    /// [`nice_plug_vizia::assets::register_noto_sans_light()`][assets::register_noto_sans_light()]
-    /// at the start of your app function for the font to work correctly.
+    /// Apply Vizia's built-in theme plus this crate's root and widget styles.
     #[default]
     Custom,
 }
@@ -99,7 +94,10 @@ pub struct ViziaState {
     size: AtomicCell<Option<(u32, u32)>>,
     /// A scale factor that should be applied to `size` separate from from any system HiDPI scaling.
     /// This can be used to allow GUIs to be scaled uniformly.
-    #[serde(with = "nice_plug_core::params::persist::serialize_atomic_cell")]
+    #[serde(
+        serialize_with = "nice_plug_core::params::persist::serialize_atomic_cell::serialize",
+        deserialize_with = "deserialize_scale_factor"
+    )]
     scale_factor: AtomicCell<f64>,
     /// Resize configuration.
     #[serde(skip)]
@@ -127,6 +125,20 @@ impl<F: Fn() -> (u32, u32) + Send + Sync + 'static> ViziaSize for F {
     }
 }
 
+pub(crate) fn valid_scale_factor(factor: f64) -> bool {
+    factor.is_finite() && factor > 0.0
+}
+
+fn deserialize_scale_factor<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<AtomicCell<f64>, D::Error> {
+    let factor = f64::deserialize(deserializer)?;
+    if !valid_scale_factor(factor) {
+        return Err(serde::de::Error::custom("zoom must be finite and positive"));
+    }
+    Ok(AtomicCell::new(factor))
+}
+
 fn empty_size_fn() -> Box<dyn Fn() -> (u32, u32) + Send + Sync> {
     Box::new(|| (0, 0))
 }
@@ -146,7 +158,7 @@ impl Debug for ViziaState {
 impl<'a> PersistentField<'a, ViziaState> for Arc<ViziaState> {
     fn set(&self, new_value: ViziaState) {
         self.size.store(new_value.size.load());
-        self.scale_factor.store(new_value.scale_factor.load());
+        self.set_user_scale_factor(new_value.scale_factor.load());
     }
 
     fn map<F, R>(&self, f: F) -> R
@@ -226,9 +238,11 @@ impl ViziaState {
         self.scale_factor.load()
     }
 
-    /// Store the GUI's user scale factor.
+    /// Store the GUI's user scale factor. Nonfinite and nonpositive values are ignored.
     pub fn set_user_scale_factor(&self, factor: f64) {
-        self.scale_factor.store(factor);
+        if valid_scale_factor(factor) {
+            self.scale_factor.store(factor);
+        }
     }
 
     /// Whether the GUI is currently visible.
@@ -241,6 +255,22 @@ impl ViziaState {
 #[cfg(test)]
 mod state_tests {
     use super::*;
+
+    #[test]
+    fn invalid_zoom_is_rejected_at_setter_and_preset_boundaries() {
+        let state = ViziaState::new((200, 100));
+        for factor in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            state.set_user_scale_factor(factor);
+            assert_eq!(state.user_scale_factor(), 1.0);
+        }
+        for json in [
+            r#"{"scale_factor":0}"#,
+            r#"{"scale_factor":-1}"#,
+            r#"{"scale_factor":1e999}"#,
+        ] {
+            assert!(serde_json::from_str::<ViziaState>(json).is_err());
+        }
+    }
 
     #[test]
     fn restoring_old_presets_keeps_the_configured_initial_size() {

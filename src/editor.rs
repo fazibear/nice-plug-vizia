@@ -2,7 +2,6 @@
 
 use crossbeam::atomic::AtomicCell;
 use nice_plug_core::context::gui::GuiContext;
-use nice_plug_core::debug::*;
 use nice_plug_core::editor::dpi::{LogicalSize, NativeSize, Size};
 use nice_plug_core::editor::{
     Editor, EditorHandle, HostMethods, Modifiers, ParentWindowHandle, ResizeHint, SpawnedEditor,
@@ -68,6 +67,27 @@ impl KeyInjectState {
             text_focused: AtomicBool::new(false),
             pending: Mutex::new(VecDeque::new()),
         })
+    }
+
+    fn reset(&self) {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        self.text_focused.store(false, Ordering::Release);
+        pending.clear();
+    }
+}
+
+fn apply_pending_window_state(cx: &mut Context, state: &ViziaState, pending: &AtomicBool) {
+    if pending.swap(false, Ordering::AcqRel) {
+        let (width, height) = state.inner_logical_size();
+        let mut cx = EventContext::new(cx);
+        cx.emit_to(
+            Entity::root(),
+            WindowEvent::SetSize(WindowSize::new(width, height)),
+        );
+        cx.emit_to(
+            Entity::root(),
+            WindowEvent::SetUserScale(state.user_scale_factor()),
+        );
     }
 }
 
@@ -165,9 +185,7 @@ pub struct ViziaEditor {
     pub(crate) emit_parameters_changed_event: Arc<AtomicBool>,
 
     /// Shared registry of `SyncSignal<f32>`s tracking each parameter's live value. Widgets
-    /// subscribe via `cx.data::<ParamRegistry>()`; the editor handle calls `flush_all()` from
-    /// its parameter-change callbacks so the reactive graph picks
-    /// up value changes that nice-plug reports.
+    /// subscribe via `cx.data::<ParamRegistry>()`; idle polling flushes host changes once per frame.
     pub(crate) param_registry: ParamRegistry,
 
     /// Shared state bridging the host-thread
@@ -195,19 +213,19 @@ impl Editor for ViziaEditor {
 
         // Prevent stale runtime-bound signals from previous editor instances from being reused.
         param_registry.clear_signals();
+        self.key_inject.reset();
+        let pending_window_state = Arc::new(AtomicBool::new(false));
 
         let (unscaled_width, unscaled_height) = vizia_state.inner_logical_size();
         let user_scale_factor = vizia_state.user_scale_factor();
 
         let mut application = Application::new(move |cx| {
-            if let Err(err) = cx.add_stylesheet(include_style!("src/assets/theme.css")) {
-                nice_error!("Failed to load stylesheet: {err:?}");
-                panic!();
+            if theming == ViziaTheming::Custom {
+                if let Err(err) = cx.add_stylesheet(include_style!("src/assets/theme.css")) {
+                    panic!("Failed to load stylesheet: {err:?}");
+                }
+                widgets::register_theme(cx);
             }
-
-            // There doesn't seem to be any way to bundle styles with a widget, so we'll always
-            // include the style sheet for our custom widgets at context creation
-            widgets::register_theme(cx);
 
             // Install the parameter signal registry so widgets can find it via
             // `cx.data::<ParamRegistry>()`. `ParamRegistry` is a cheap handle (Arc internally),
@@ -237,11 +255,14 @@ impl Editor for ViziaEditor {
         .user_scale_factor(user_scale_factor)
         .with_frame_policy(FramePolicy::Continuous)
         .on_idle({
+            let pending_window_state = pending_window_state.clone();
             let emit_parameters_changed_event = self.emit_parameters_changed_event.clone();
+            let param_registry = param_registry.clone();
             let key_inject = self.key_inject.clone();
             let size_tracking = self.scaling_ctx.clone();
             let vizia_state = self.vizia_state.clone();
             move |cx| {
+                apply_pending_window_state(cx, &vizia_state, &pending_window_state);
                 // The host applied a size from before a DPI change.
                 if size_tracking
                     .pending_correction
@@ -260,6 +281,7 @@ impl Editor for ViziaEditor {
                     .compare_exchange(true, false, Ordering::AcqRel, Ordering::Relaxed)
                     .is_ok()
                 {
+                    param_registry.flush_all();
                     cx.emit_custom(
                         Event::new(RawParamEvent::ParametersChanged)
                             .propagate(Propagation::Subtree),
@@ -345,6 +367,7 @@ impl Editor for ViziaEditor {
                 vizia_state: self.vizia_state.clone(),
                 scaling_ctx: self.scaling_ctx.clone(),
                 emit_parameters_changed_event: self.emit_parameters_changed_event.clone(),
+                pending_window_state,
                 param_registry,
                 key_inject: self.key_inject.clone(),
             },
@@ -431,16 +454,14 @@ pub struct ViziaEditorHandle {
     /// Shared with [`ViziaEditor::scaling_ctx`].
     scaling_ctx: Arc<SystemScalingContext>,
     emit_parameters_changed_event: Arc<AtomicBool>,
+    pending_window_state: Arc<AtomicBool>,
     param_registry: ParamRegistry,
     key_inject: Arc<KeyInjectState>,
 }
 
 impl ViziaEditorHandle {
     fn parameters_changed(&self) {
-        // Push the new value into the registry's signals — observers bound via `Binding::new`
-        // wake up and rebuild. Also flag a `ParametersChanged` idle event for any widgets that
-        // still rely on the older (pre-signal) notification path.
-        self.param_registry.flush_all();
+        // Coalesce host notifications into one signal refresh on the next idle tick.
         self.emit_parameters_changed_event
             .store(true, Ordering::Relaxed);
     }
@@ -551,6 +572,7 @@ impl EditorHandle for ViziaEditorHandle {
     }
 
     fn state_changed(&self) {
+        self.pending_window_state.store(true, Ordering::Release);
         self.parameters_changed();
     }
 
@@ -608,12 +630,8 @@ impl EditorHandle for ViziaEditorHandle {
             VirtualKeyCode::Tab => {
                 Some(KeyInject::ControlKey(Code::Tab, Key::Named(NamedKey::Tab)))
             }
-            VirtualKeyCode::Return => Some(KeyInject::ControlKey(
+            VirtualKeyCode::Return | VirtualKeyCode::NumpadEnter => Some(KeyInject::ControlKey(
                 Code::Enter,
-                Key::Named(NamedKey::Enter),
-            )),
-            VirtualKeyCode::NumpadEnter => Some(KeyInject::ControlKey(
-                Code::NumpadEnter,
                 Key::Named(NamedKey::Enter),
             )),
             VirtualKeyCode::Pause => Some(KeyInject::ControlKey(
@@ -692,11 +710,16 @@ impl EditorHandle for ViziaEditorHandle {
         // Push the queued event on key-down; on key-up just claim the event so
         // the host doesn't pick the release up as a separate accelerator.
         if is_down {
-            self.key_inject
+            let mut pending = self
+                .key_inject
                 .pending
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push_back(entry);
+                .unwrap_or_else(|e| e.into_inner());
+            // Teardown may have reset focus while this callback waited for the queue.
+            if !self.key_inject.text_focused.load(Ordering::Acquire) {
+                return false;
+            }
+            pending.push_back(entry);
         }
         true
     }
@@ -707,12 +730,155 @@ impl Drop for ViziaEditorHandle {
         self.vizia_state.open.store(false, Ordering::Release);
         self.scaling_ctx.reset();
         self.param_registry.clear_signals();
+        self.key_inject.reset();
     }
 }
 
 #[cfg(test)]
 mod scaling_tests {
     use super::*;
+
+    #[test]
+    fn restored_window_state_is_applied_once_on_idle() {
+        use nice_plug_core::params::persist::PersistentField;
+
+        let state = ViziaState::new((200, 100));
+        let handle = ViziaEditorHandle {
+            vizia_state: state.clone(),
+            scaling_ctx: SystemScalingContext::new(),
+            emit_parameters_changed_event: Arc::new(AtomicBool::new(false)),
+            pending_window_state: Arc::new(AtomicBool::new(false)),
+            param_registry: ParamRegistry::new(),
+            key_inject: KeyInjectState::new(),
+        };
+        let mut context = Context::new();
+        widgets::WindowModel {
+            vizia_state: state.clone(),
+        }
+        .build(&mut context);
+        let restored =
+            serde_json::from_str::<ViziaState>(r#"{"size":[480,320],"scale_factor":1.5}"#).unwrap();
+        PersistentField::set(&state, restored);
+        handle.state_changed();
+        handle.state_changed();
+
+        let mut sizes = Vec::new();
+        let mut scales = Vec::new();
+        for _ in 0..2 {
+            apply_pending_window_state(&mut context, &state, &handle.pending_window_state);
+            vizia::events::EventManager::new().flush_events(&mut context, |event| match event {
+                WindowEvent::SetSize(size) => sizes.push((size.width, size.height)),
+                WindowEvent::SetUserScale(scale) => scales.push(*scale),
+                _ => (),
+            });
+        }
+        assert_eq!(sizes, [(480, 320)]);
+        assert_eq!(scales, [1.5]);
+        assert_eq!(state.scaled_logical_size(), (720, 480));
+    }
+
+    #[test]
+    fn closing_and_resetting_clear_keyboard_focus_and_pending_keys() {
+        let key_inject = KeyInjectState::new();
+        for _ in 0..2 {
+            let handle = ViziaEditorHandle {
+                vizia_state: ViziaState::new((200, 100)),
+                scaling_ctx: SystemScalingContext::new(),
+                emit_parameters_changed_event: Arc::new(AtomicBool::new(false)),
+                pending_window_state: Arc::new(AtomicBool::new(false)),
+                param_registry: ParamRegistry::new(),
+                key_inject: key_inject.clone(),
+            };
+            assert!(!handle.on_virtual_key_from_host(
+                VirtualKeyCode::Space,
+                true,
+                Modifiers::empty()
+            ));
+            key_inject.text_focused.store(true, Ordering::Release);
+            assert!(handle.on_virtual_key_from_host(
+                VirtualKeyCode::Space,
+                true,
+                Modifiers::empty()
+            ));
+            assert_eq!(key_inject.pending.lock().unwrap().len(), 1);
+            drop(handle);
+            assert!(!key_inject.text_focused.load(Ordering::Acquire));
+            assert!(key_inject.pending.lock().unwrap().is_empty());
+        }
+
+        key_inject.text_focused.store(true, Ordering::Release);
+        key_inject
+            .pending
+            .lock()
+            .unwrap()
+            .push_back(KeyInject::Char('x'));
+        key_inject.reset();
+        assert!(!key_inject.text_focused.load(Ordering::Acquire));
+        assert!(key_inject.pending.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn host_notifications_defer_signal_reads_until_idle() {
+        use nice_plug_core::params::Param;
+        let owner = crate::widgets::test_params::owner();
+        let _context = Context::new();
+        let registry = ParamRegistry::with_params(owner.clone());
+        let value = registry.unmodulated(owner.gain.as_ptr());
+        let handle = ViziaEditorHandle {
+            vizia_state: ViziaState::new((200, 100)),
+            scaling_ctx: SystemScalingContext::new(),
+            emit_parameters_changed_event: Arc::new(AtomicBool::new(false)),
+            pending_window_state: Arc::new(AtomicBool::new(false)),
+            param_registry: registry,
+            key_inject: KeyInjectState::new(),
+        };
+        // SAFETY: the retained owner keeps this parameter alive.
+        unsafe {
+            owner.gain.as_ptr()._internal_set_normalized_value(0.75);
+        }
+        for _ in 0..200 {
+            handle.param_value_changed("gain", 0.75);
+            handle.param_modulation_changed("gain", 0.0);
+        }
+        handle.state_changed();
+        assert_eq!(value.get(), 0.5);
+        assert!(handle.emit_parameters_changed_event.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn both_enter_keys_submit_a_focused_textbox() {
+        let mut context = Context::new();
+        let submitted = Arc::new(AtomicBool::new(false));
+        let submitted_by_textbox = submitted.clone();
+        let textbox = Textbox::new(&mut context, String::from("value"))
+            .on_submit(move |_, _, enter| submitted_by_textbox.store(enter, Ordering::Release))
+            .entity();
+        let handle = ViziaEditorHandle {
+            vizia_state: ViziaState::new((200, 100)),
+            scaling_ctx: SystemScalingContext::new(),
+            emit_parameters_changed_event: Arc::new(AtomicBool::new(false)),
+            pending_window_state: Arc::new(AtomicBool::new(false)),
+            param_registry: ParamRegistry::new(),
+            key_inject: KeyInjectState::new(),
+        };
+        handle
+            .key_inject
+            .text_focused
+            .store(true, Ordering::Release);
+        for key in [VirtualKeyCode::Return, VirtualKeyCode::NumpadEnter] {
+            submitted.store(false, Ordering::Release);
+            assert!(handle.on_virtual_key_from_host(key, true, Modifiers::empty()));
+            assert!(handle.on_virtual_key_from_host(key, false, Modifiers::empty()));
+            let mut pending = handle.key_inject.pending.lock().unwrap();
+            assert_eq!(pending.len(), 1);
+            let Some(KeyInject::ControlKey(code, key)) = pending.pop_front() else {
+                panic!("expected a control key");
+            };
+            EventContext::new(&mut context).emit_to(textbox, WindowEvent::KeyDown(code, Some(key)));
+            vizia::events::EventManager::new().flush_events(&mut context, |_| {});
+            assert!(submitted.load(Ordering::Acquire));
+        }
+    }
 
     #[test]
     fn actual_dpi_overrides_fallback_and_user_zoom_is_applied_once() {
